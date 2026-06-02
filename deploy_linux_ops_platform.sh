@@ -1408,18 +1408,47 @@ check_docker() {
     install_docker_if_needed
 }
 
+configure_docker_registry() {
+    local mirror
+    local tmp_file
+
+    read -r -p "请输入镜像源地址，例如 https://docker.1ms.run: " mirror
+    input_not_empty "$mirror" || return 1
+
+    tmp_file="$(mktemp)" || return 1
+    cat > "$tmp_file" <<EOF
+{
+  "registry-mirrors": ["$mirror"]
+}
+EOF
+
+    run_or_ask_sudo mkdir -p /etc/docker &&
+    run_or_ask_sudo cp "$tmp_file" /etc/docker/daemon.json &&
+    rm -f "$tmp_file" &&
+    success "Docker 镜像源已写入 /etc/docker/daemon.json"
+
+    if command_exists systemctl; then
+        run_or_ask_sudo systemctl restart docker
+    else
+        run_or_ask_sudo service docker restart
+    fi
+}
+
 show_menu() {
     clear
     echo "========== Docker 管理模块 =========="
     echo "1. 查看 Docker 版本"
     echo "2. 查看容器列表"
     echo "3. 查看镜像列表"
-    echo "4. 启动容器"
-    echo "5. 停止容器"
-    echo "6. 重启容器"
-    echo "7. 查看容器日志"
-    echo "8. 删除容器"
-    echo "9. 删除镜像"
+    echo "4. 拉取镜像"
+    echo "5. 创建并运行容器"
+    echo "6. 启动容器"
+    echo "7. 停止容器"
+    echo "8. 重启容器"
+    echo "9. 查看容器日志"
+    echo "10. 删除容器"
+    echo "11. 删除镜像"
+    echo "12. 配置 Docker 镜像源"
     echo "0. 返回主菜单"
     echo "===================================="
 }
@@ -1450,44 +1479,80 @@ do
             ;;
         4)
             check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            run_or_ask_sudo docker pull "$image"
+            log "拉取 Docker 镜像: $image"
+            pause
+            ;;
+        5)
+            check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            read -r -p "请输入容器名称: " name
+            input_not_empty "$name" || { pause; continue; }
+            read -r -p "请输入端口映射，留空则不映射，例如 8080:80: " ports
+            read -r -p "请输入启动命令，留空使用镜像默认命令: " cmd
+            if [ -n "$ports" ] && [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image" $cmd
+            elif [ -n "$ports" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image"
+            elif [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" "$image" $cmd
+            else
+                run_or_ask_sudo docker run -d --name "$name" "$image"
+            fi
+            log "创建并运行 Docker 容器: $name ($image)"
+            pause
+            ;;
+        6)
+            check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker start "$name"
             log "启动容器: $name"
             pause
             ;;
-        5)
+        7)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker stop "$name"
             log "停止容器: $name"
             pause
             ;;
-        6)
+        8)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker restart "$name"
             log "重启容器: $name"
             pause
             ;;
-        7)
+        9)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker logs --tail=100 "$name"
             log "查看容器日志: $name"
             pause
             ;;
-        8)
+        10)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_high_risk docker rm "$name"
             log "删除容器: $name"
             pause
             ;;
-        9)
+        11)
             check_docker || { pause; continue; }
             read -p "请输入镜像名或 ID: " name
             run_high_risk docker rmi "$name"
             log "删除镜像: $name"
+            pause
+            ;;
+        12)
+            clear
+            section_title "配置 Docker 镜像源"
+            check_docker || { pause; continue; }
+            configure_docker_registry
+            log "配置 Docker 镜像源"
             pause
             ;;
         0)
@@ -1499,6 +1564,7 @@ do
             ;;
     esac
 done
+
 DOCKER
 
 cat > "$PROJECT_DIR/modules/git_manage.sh" <<'GIT'
@@ -1576,18 +1642,127 @@ ensure_git_repo() {
     return 1
 }
 
+add_or_update_remote() {
+    local remote
+    local url
+    local confirm
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    read -r -p "请输入远程仓库地址: " url
+    input_not_empty "$url" || return 1
+    if git remote get-url "$remote" >/dev/null 2>&1; then
+        warning "远程仓库 $remote 已存在。"
+        read -r -p "是否覆盖该远程地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git remote set-url "$remote" "$url" && success "远程仓库已更新：$remote -> $url"
+        else
+            warning "已取消添加远程仓库。"
+            return 1
+        fi
+    else
+        git remote add "$remote" "$url" && success "远程仓库已添加：$remote -> $url"
+    fi
+    log "添加/更新 Git 远程仓库: $remote -> $url"
+}
+
+handle_push_failure() {
+    local err_file="$1"
+    local remote="$2"
+    local confirm
+
+    if grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
+        warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
+        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    elif grep -Eqi "Authentication failed|Invalid username or token|Password authentication is not supported|403|Permission to .* denied" "$err_file"; then
+        warning "推送失败：GitHub 认证或权限不足。"
+        echo "HTTPS 推送需要使用 Personal Access Token，不能使用 GitHub 登录密码。"
+        echo "也可以把远程地址改为 SSH，例如 git@github.com:用户名/仓库名.git。"
+        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    else
+        warning "推送失败，请根据上方 Git 输出检查原因。"
+    fi
+}
+
+push_with_guidance() {
+    local remote
+    local branch
+    local current_branch
+    local tmp_err
+    local ret
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    current_branch=$(git branch --show-current 2>/dev/null)
+    read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+    branch=${branch:-${current_branch:-master}}
+
+    tmp_err="$(mktemp)" || {
+        git push -u "$remote" "$branch"
+        return $?
+    }
+
+    git push -u "$remote" "$branch" 2> >(tee "$tmp_err" >&2)
+    ret=$?
+    if [ "$ret" -ne 0 ]; then
+        handle_push_failure "$tmp_err" "$remote"
+    fi
+    rm -f "$tmp_err"
+    log "Git push: $remote $branch"
+    return "$ret"
+}
+
+commit_with_auto_add() {
+    local msg
+    local confirm
+
+    ensure_git_repo || return 1
+    read -p "请输入提交说明: " msg
+    input_not_empty "$msg" || return 1
+
+    if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+        warning "检测到有未暂存的修改或未跟踪文件。"
+        read -r -p "是否先自动执行 git add .？[Y/n]: " confirm
+        if [ -z "$confirm" ] || _confirm_yes "$confirm"; then
+            git add . || return 1
+            success "已执行 git add ."
+        else
+            warning "已跳过 git add .，将只提交已暂存内容。"
+        fi
+    fi
+
+    if git diff --cached --quiet; then
+        warning "没有可提交的暂存内容。"
+        return 1
+    fi
+
+    git commit -m "$msg"
+    log "Git commit: $msg"
+}
+
 show_menu() {
     clear
     echo "========== Git 管理模块 =========="
     echo "1. 查看 Git 版本"
     echo "2. 查看当前仓库状态"
     echo "3. 拉取代码"
-    echo "4. 提交代码"
-    echo "5. 查看分支"
-    echo "6. 切换分支"
-    echo "7. 克隆仓库"
-    echo "8. 查看提交日志"
-    echo "9. 初始化 Git 仓库"
+    echo "4. 查看提交日志"
+    echo "5. 添加全部文件"
+    echo "6. 提交代码"
+    echo "7. 推送代码"
+    echo "8. 查看远程仓库"
+    echo "9. 添加远程仓库"
+    echo "10. 删除远程仓库"
+    echo "11. 初始化 Git 仓库"
+    echo "12. 克隆仓库"
     echo "0. 返回主菜单"
     echo "================================="
 }
@@ -1617,29 +1792,70 @@ do
             pause
             ;;
         4)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入提交说明: " msg
-            input_not_empty "$msg" || { pause; continue; }
-            git add .
-            git commit -m "$msg"
-            log "Git commit: $msg"
+            clear
+            section_title "提交记录"
+            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
+            log "查看 Git 日志"
             pause
             ;;
         5)
-            clear
-            ensure_git_repo && git branch -a
-            log "查看 Git 分支"
+            ensure_git_repo && git add . && success "已执行 git add ."
+            log "Git add"
             pause
             ;;
         6)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入分支名: " branch
-            input_not_empty "$branch" || { pause; continue; }
-            git checkout "$branch"
-            log "切换 Git 分支: $branch"
+            commit_with_auto_add
             pause
             ;;
         7)
+            push_with_guidance
+            pause
+            ;;
+        8)
+            clear
+            section_title "远程仓库"
+            ensure_git_repo && git remote -v
+            log "查看 Git 远程仓库"
+            pause
+            ;;
+        9)
+            clear
+            section_title "添加远程仓库"
+            add_or_update_remote
+            pause
+            ;;
+        10)
+            clear
+            section_title "删除远程仓库"
+            ensure_git_repo || { pause; continue; }
+            git remote -v
+            echo
+            read -r -p "请输入要删除的远程名: " remote
+            input_not_empty "$remote" || { pause; continue; }
+            read -r -p "确认删除远程仓库 $remote？[y/N]: " confirm
+            if _confirm_yes "$confirm"; then
+                git remote remove "$remote" && success "远程仓库已删除：$remote"
+                log "删除 Git 远程仓库: $remote"
+            else
+                warning "已取消删除远程仓库。"
+            fi
+            pause
+            ;;
+        11)
+            clear
+            section_title "初始化 Git 仓库"
+            check_git || { pause; continue; }
+            if is_git_repo; then
+                warning "当前目录已经是 Git 仓库。"
+            else
+                git init && success "Git 仓库初始化完成。"
+                log "初始化 Git 仓库"
+            fi
+            pause
+            ;;
+        12)
+            clear
+            section_title "克隆仓库"
             check_git || { pause; continue; }
             read -p "请输入仓库地址: " repo
             input_not_empty "$repo" || { pause; continue; }
@@ -1650,24 +1866,6 @@ do
                 git clone "$repo"
             fi
             log "克隆 Git 仓库: $repo"
-            pause
-            ;;
-        8)
-            clear
-            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
-            log "查看 Git 日志"
-            pause
-            ;;
-        9)
-            clear
-            section_title "初始化 Git 仓库"
-            check_git || { pause; continue; }
-            if is_git_repo; then
-                warning "当前目录已经是 Git 仓库。"
-            else
-                git init && success "Git 仓库初始化完成。"
-                log "初始化 Git 仓库"
-            fi
             pause
             ;;
         0)
@@ -2449,18 +2647,47 @@ check_docker() {
     install_docker_if_needed
 }
 
+configure_docker_registry() {
+    local mirror
+    local tmp_file
+
+    read -r -p "请输入镜像源地址，例如 https://docker.1ms.run: " mirror
+    input_not_empty "$mirror" || return 1
+
+    tmp_file="$(mktemp)" || return 1
+    cat > "$tmp_file" <<EOF
+{
+  "registry-mirrors": ["$mirror"]
+}
+EOF
+
+    run_or_ask_sudo mkdir -p /etc/docker &&
+    run_or_ask_sudo cp "$tmp_file" /etc/docker/daemon.json &&
+    rm -f "$tmp_file" &&
+    success "Docker 镜像源已写入 /etc/docker/daemon.json"
+
+    if command_exists systemctl; then
+        run_or_ask_sudo systemctl restart docker
+    else
+        run_or_ask_sudo service docker restart
+    fi
+}
+
 show_menu() {
     clear
     echo "========== Docker 管理模块 =========="
     echo "1. 查看 Docker 版本"
     echo "2. 查看容器列表"
     echo "3. 查看镜像列表"
-    echo "4. 启动容器"
-    echo "5. 停止容器"
-    echo "6. 重启容器"
-    echo "7. 查看容器日志"
-    echo "8. 删除容器"
-    echo "9. 删除镜像"
+    echo "4. 拉取镜像"
+    echo "5. 创建并运行容器"
+    echo "6. 启动容器"
+    echo "7. 停止容器"
+    echo "8. 重启容器"
+    echo "9. 查看容器日志"
+    echo "10. 删除容器"
+    echo "11. 删除镜像"
+    echo "12. 配置 Docker 镜像源"
     echo "0. 返回主菜单"
     echo "===================================="
 }
@@ -2491,44 +2718,80 @@ do
             ;;
         4)
             check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            run_or_ask_sudo docker pull "$image"
+            log "拉取 Docker 镜像: $image"
+            pause
+            ;;
+        5)
+            check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            read -r -p "请输入容器名称: " name
+            input_not_empty "$name" || { pause; continue; }
+            read -r -p "请输入端口映射，留空则不映射，例如 8080:80: " ports
+            read -r -p "请输入启动命令，留空使用镜像默认命令: " cmd
+            if [ -n "$ports" ] && [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image" $cmd
+            elif [ -n "$ports" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image"
+            elif [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" "$image" $cmd
+            else
+                run_or_ask_sudo docker run -d --name "$name" "$image"
+            fi
+            log "创建并运行 Docker 容器: $name ($image)"
+            pause
+            ;;
+        6)
+            check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker start "$name"
             log "启动容器: $name"
             pause
             ;;
-        5)
+        7)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker stop "$name"
             log "停止容器: $name"
             pause
             ;;
-        6)
+        8)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker restart "$name"
             log "重启容器: $name"
             pause
             ;;
-        7)
+        9)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker logs --tail=100 "$name"
             log "查看容器日志: $name"
             pause
             ;;
-        8)
+        10)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_high_risk docker rm "$name"
             log "删除容器: $name"
             pause
             ;;
-        9)
+        11)
             check_docker || { pause; continue; }
             read -p "请输入镜像名或 ID: " name
             run_high_risk docker rmi "$name"
             log "删除镜像: $name"
+            pause
+            ;;
+        12)
+            clear
+            section_title "配置 Docker 镜像源"
+            check_docker || { pause; continue; }
+            configure_docker_registry
+            log "配置 Docker 镜像源"
             pause
             ;;
         0)
@@ -2540,6 +2803,7 @@ do
             ;;
     esac
 done
+
 DOCKER
 
 cat > "$PROJECT_DIR/modules/git_manage.sh" <<'GIT'
@@ -2617,18 +2881,127 @@ ensure_git_repo() {
     return 1
 }
 
+add_or_update_remote() {
+    local remote
+    local url
+    local confirm
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    read -r -p "请输入远程仓库地址: " url
+    input_not_empty "$url" || return 1
+    if git remote get-url "$remote" >/dev/null 2>&1; then
+        warning "远程仓库 $remote 已存在。"
+        read -r -p "是否覆盖该远程地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git remote set-url "$remote" "$url" && success "远程仓库已更新：$remote -> $url"
+        else
+            warning "已取消添加远程仓库。"
+            return 1
+        fi
+    else
+        git remote add "$remote" "$url" && success "远程仓库已添加：$remote -> $url"
+    fi
+    log "添加/更新 Git 远程仓库: $remote -> $url"
+}
+
+handle_push_failure() {
+    local err_file="$1"
+    local remote="$2"
+    local confirm
+
+    if grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
+        warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
+        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    elif grep -Eqi "Authentication failed|Invalid username or token|Password authentication is not supported|403|Permission to .* denied" "$err_file"; then
+        warning "推送失败：GitHub 认证或权限不足。"
+        echo "HTTPS 推送需要使用 Personal Access Token，不能使用 GitHub 登录密码。"
+        echo "也可以把远程地址改为 SSH，例如 git@github.com:用户名/仓库名.git。"
+        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    else
+        warning "推送失败，请根据上方 Git 输出检查原因。"
+    fi
+}
+
+push_with_guidance() {
+    local remote
+    local branch
+    local current_branch
+    local tmp_err
+    local ret
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    current_branch=$(git branch --show-current 2>/dev/null)
+    read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+    branch=${branch:-${current_branch:-master}}
+
+    tmp_err="$(mktemp)" || {
+        git push -u "$remote" "$branch"
+        return $?
+    }
+
+    git push -u "$remote" "$branch" 2> >(tee "$tmp_err" >&2)
+    ret=$?
+    if [ "$ret" -ne 0 ]; then
+        handle_push_failure "$tmp_err" "$remote"
+    fi
+    rm -f "$tmp_err"
+    log "Git push: $remote $branch"
+    return "$ret"
+}
+
+commit_with_auto_add() {
+    local msg
+    local confirm
+
+    ensure_git_repo || return 1
+    read -p "请输入提交说明: " msg
+    input_not_empty "$msg" || return 1
+
+    if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+        warning "检测到有未暂存的修改或未跟踪文件。"
+        read -r -p "是否先自动执行 git add .？[Y/n]: " confirm
+        if [ -z "$confirm" ] || _confirm_yes "$confirm"; then
+            git add . || return 1
+            success "已执行 git add ."
+        else
+            warning "已跳过 git add .，将只提交已暂存内容。"
+        fi
+    fi
+
+    if git diff --cached --quiet; then
+        warning "没有可提交的暂存内容。"
+        return 1
+    fi
+
+    git commit -m "$msg"
+    log "Git commit: $msg"
+}
+
 show_menu() {
     clear
     echo "========== Git 管理模块 =========="
     echo "1. 查看 Git 版本"
     echo "2. 查看当前仓库状态"
     echo "3. 拉取代码"
-    echo "4. 提交代码"
-    echo "5. 查看分支"
-    echo "6. 切换分支"
-    echo "7. 克隆仓库"
-    echo "8. 查看提交日志"
-    echo "9. 初始化 Git 仓库"
+    echo "4. 查看提交日志"
+    echo "5. 添加全部文件"
+    echo "6. 提交代码"
+    echo "7. 推送代码"
+    echo "8. 查看远程仓库"
+    echo "9. 添加远程仓库"
+    echo "10. 删除远程仓库"
+    echo "11. 初始化 Git 仓库"
+    echo "12. 克隆仓库"
     echo "0. 返回主菜单"
     echo "================================="
 }
@@ -2658,29 +3031,70 @@ do
             pause
             ;;
         4)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入提交说明: " msg
-            input_not_empty "$msg" || { pause; continue; }
-            git add .
-            git commit -m "$msg"
-            log "Git commit: $msg"
+            clear
+            section_title "提交记录"
+            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
+            log "查看 Git 日志"
             pause
             ;;
         5)
-            clear
-            ensure_git_repo && git branch -a
-            log "查看 Git 分支"
+            ensure_git_repo && git add . && success "已执行 git add ."
+            log "Git add"
             pause
             ;;
         6)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入分支名: " branch
-            input_not_empty "$branch" || { pause; continue; }
-            git checkout "$branch"
-            log "切换 Git 分支: $branch"
+            commit_with_auto_add
             pause
             ;;
         7)
+            push_with_guidance
+            pause
+            ;;
+        8)
+            clear
+            section_title "远程仓库"
+            ensure_git_repo && git remote -v
+            log "查看 Git 远程仓库"
+            pause
+            ;;
+        9)
+            clear
+            section_title "添加远程仓库"
+            add_or_update_remote
+            pause
+            ;;
+        10)
+            clear
+            section_title "删除远程仓库"
+            ensure_git_repo || { pause; continue; }
+            git remote -v
+            echo
+            read -r -p "请输入要删除的远程名: " remote
+            input_not_empty "$remote" || { pause; continue; }
+            read -r -p "确认删除远程仓库 $remote？[y/N]: " confirm
+            if _confirm_yes "$confirm"; then
+                git remote remove "$remote" && success "远程仓库已删除：$remote"
+                log "删除 Git 远程仓库: $remote"
+            else
+                warning "已取消删除远程仓库。"
+            fi
+            pause
+            ;;
+        11)
+            clear
+            section_title "初始化 Git 仓库"
+            check_git || { pause; continue; }
+            if is_git_repo; then
+                warning "当前目录已经是 Git 仓库。"
+            else
+                git init && success "Git 仓库初始化完成。"
+                log "初始化 Git 仓库"
+            fi
+            pause
+            ;;
+        12)
+            clear
+            section_title "克隆仓库"
             check_git || { pause; continue; }
             read -p "请输入仓库地址: " repo
             input_not_empty "$repo" || { pause; continue; }
@@ -2691,24 +3105,6 @@ do
                 git clone "$repo"
             fi
             log "克隆 Git 仓库: $repo"
-            pause
-            ;;
-        8)
-            clear
-            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
-            log "查看 Git 日志"
-            pause
-            ;;
-        9)
-            clear
-            section_title "初始化 Git 仓库"
-            check_git || { pause; continue; }
-            if is_git_repo; then
-                warning "当前目录已经是 Git 仓库。"
-            else
-                git init && success "Git 仓库初始化完成。"
-                log "初始化 Git 仓库"
-            fi
             pause
             ;;
         0)
@@ -3062,18 +3458,47 @@ check_docker() {
     install_docker_if_needed
 }
 
+configure_docker_registry() {
+    local mirror
+    local tmp_file
+
+    read -r -p "请输入镜像源地址，例如 https://docker.1ms.run: " mirror
+    input_not_empty "$mirror" || return 1
+
+    tmp_file="$(mktemp)" || return 1
+    cat > "$tmp_file" <<EOF
+{
+  "registry-mirrors": ["$mirror"]
+}
+EOF
+
+    run_or_ask_sudo mkdir -p /etc/docker &&
+    run_or_ask_sudo cp "$tmp_file" /etc/docker/daemon.json &&
+    rm -f "$tmp_file" &&
+    success "Docker 镜像源已写入 /etc/docker/daemon.json"
+
+    if command_exists systemctl; then
+        run_or_ask_sudo systemctl restart docker
+    else
+        run_or_ask_sudo service docker restart
+    fi
+}
+
 show_menu() {
     clear
     echo "========== Docker 管理模块 =========="
     echo "1. 查看 Docker 版本"
     echo "2. 查看容器列表"
     echo "3. 查看镜像列表"
-    echo "4. 启动容器"
-    echo "5. 停止容器"
-    echo "6. 重启容器"
-    echo "7. 查看容器日志"
-    echo "8. 删除容器"
-    echo "9. 删除镜像"
+    echo "4. 拉取镜像"
+    echo "5. 创建并运行容器"
+    echo "6. 启动容器"
+    echo "7. 停止容器"
+    echo "8. 重启容器"
+    echo "9. 查看容器日志"
+    echo "10. 删除容器"
+    echo "11. 删除镜像"
+    echo "12. 配置 Docker 镜像源"
     echo "0. 返回主菜单"
     echo "===================================="
 }
@@ -3104,44 +3529,80 @@ do
             ;;
         4)
             check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            run_or_ask_sudo docker pull "$image"
+            log "拉取 Docker 镜像: $image"
+            pause
+            ;;
+        5)
+            check_docker || { pause; continue; }
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            read -r -p "请输入容器名称: " name
+            input_not_empty "$name" || { pause; continue; }
+            read -r -p "请输入端口映射，留空则不映射，例如 8080:80: " ports
+            read -r -p "请输入启动命令，留空使用镜像默认命令: " cmd
+            if [ -n "$ports" ] && [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image" $cmd
+            elif [ -n "$ports" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image"
+            elif [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" "$image" $cmd
+            else
+                run_or_ask_sudo docker run -d --name "$name" "$image"
+            fi
+            log "创建并运行 Docker 容器: $name ($image)"
+            pause
+            ;;
+        6)
+            check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker start "$name"
             log "启动容器: $name"
             pause
             ;;
-        5)
+        7)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker stop "$name"
             log "停止容器: $name"
             pause
             ;;
-        6)
+        8)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker restart "$name"
             log "重启容器: $name"
             pause
             ;;
-        7)
+        9)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker logs --tail=100 "$name"
             log "查看容器日志: $name"
             pause
             ;;
-        8)
+        10)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_high_risk docker rm "$name"
             log "删除容器: $name"
             pause
             ;;
-        9)
+        11)
             check_docker || { pause; continue; }
             read -p "请输入镜像名或 ID: " name
             run_high_risk docker rmi "$name"
             log "删除镜像: $name"
+            pause
+            ;;
+        12)
+            clear
+            section_title "配置 Docker 镜像源"
+            check_docker || { pause; continue; }
+            configure_docker_registry
+            log "配置 Docker 镜像源"
             pause
             ;;
         0)
@@ -3153,6 +3614,7 @@ do
             ;;
     esac
 done
+
 DOCKER
 
 cat > "$PROJECT_DIR/modules/git_manage.sh" <<'GIT'
@@ -3230,18 +3692,127 @@ ensure_git_repo() {
     return 1
 }
 
+add_or_update_remote() {
+    local remote
+    local url
+    local confirm
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    read -r -p "请输入远程仓库地址: " url
+    input_not_empty "$url" || return 1
+    if git remote get-url "$remote" >/dev/null 2>&1; then
+        warning "远程仓库 $remote 已存在。"
+        read -r -p "是否覆盖该远程地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git remote set-url "$remote" "$url" && success "远程仓库已更新：$remote -> $url"
+        else
+            warning "已取消添加远程仓库。"
+            return 1
+        fi
+    else
+        git remote add "$remote" "$url" && success "远程仓库已添加：$remote -> $url"
+    fi
+    log "添加/更新 Git 远程仓库: $remote -> $url"
+}
+
+handle_push_failure() {
+    local err_file="$1"
+    local remote="$2"
+    local confirm
+
+    if grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
+        warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
+        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    elif grep -Eqi "Authentication failed|Invalid username or token|Password authentication is not supported|403|Permission to .* denied" "$err_file"; then
+        warning "推送失败：GitHub 认证或权限不足。"
+        echo "HTTPS 推送需要使用 Personal Access Token，不能使用 GitHub 登录密码。"
+        echo "也可以把远程地址改为 SSH，例如 git@github.com:用户名/仓库名.git。"
+        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    else
+        warning "推送失败，请根据上方 Git 输出检查原因。"
+    fi
+}
+
+push_with_guidance() {
+    local remote
+    local branch
+    local current_branch
+    local tmp_err
+    local ret
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    current_branch=$(git branch --show-current 2>/dev/null)
+    read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+    branch=${branch:-${current_branch:-master}}
+
+    tmp_err="$(mktemp)" || {
+        git push -u "$remote" "$branch"
+        return $?
+    }
+
+    git push -u "$remote" "$branch" 2> >(tee "$tmp_err" >&2)
+    ret=$?
+    if [ "$ret" -ne 0 ]; then
+        handle_push_failure "$tmp_err" "$remote"
+    fi
+    rm -f "$tmp_err"
+    log "Git push: $remote $branch"
+    return "$ret"
+}
+
+commit_with_auto_add() {
+    local msg
+    local confirm
+
+    ensure_git_repo || return 1
+    read -p "请输入提交说明: " msg
+    input_not_empty "$msg" || return 1
+
+    if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+        warning "检测到有未暂存的修改或未跟踪文件。"
+        read -r -p "是否先自动执行 git add .？[Y/n]: " confirm
+        if [ -z "$confirm" ] || _confirm_yes "$confirm"; then
+            git add . || return 1
+            success "已执行 git add ."
+        else
+            warning "已跳过 git add .，将只提交已暂存内容。"
+        fi
+    fi
+
+    if git diff --cached --quiet; then
+        warning "没有可提交的暂存内容。"
+        return 1
+    fi
+
+    git commit -m "$msg"
+    log "Git commit: $msg"
+}
+
 show_menu() {
     clear
     echo "========== Git 管理模块 =========="
     echo "1. 查看 Git 版本"
     echo "2. 查看当前仓库状态"
     echo "3. 拉取代码"
-    echo "4. 提交代码"
-    echo "5. 查看分支"
-    echo "6. 切换分支"
-    echo "7. 克隆仓库"
-    echo "8. 查看提交日志"
-    echo "9. 初始化 Git 仓库"
+    echo "4. 查看提交日志"
+    echo "5. 添加全部文件"
+    echo "6. 提交代码"
+    echo "7. 推送代码"
+    echo "8. 查看远程仓库"
+    echo "9. 添加远程仓库"
+    echo "10. 删除远程仓库"
+    echo "11. 初始化 Git 仓库"
+    echo "12. 克隆仓库"
     echo "0. 返回主菜单"
     echo "================================="
 }
@@ -3271,29 +3842,70 @@ do
             pause
             ;;
         4)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入提交说明: " msg
-            input_not_empty "$msg" || { pause; continue; }
-            git add .
-            git commit -m "$msg"
-            log "Git commit: $msg"
+            clear
+            section_title "提交记录"
+            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
+            log "查看 Git 日志"
             pause
             ;;
         5)
-            clear
-            ensure_git_repo && git branch -a
-            log "查看 Git 分支"
+            ensure_git_repo && git add . && success "已执行 git add ."
+            log "Git add"
             pause
             ;;
         6)
-            ensure_git_repo || { pause; continue; }
-            read -p "请输入分支名: " branch
-            input_not_empty "$branch" || { pause; continue; }
-            git checkout "$branch"
-            log "切换 Git 分支: $branch"
+            commit_with_auto_add
             pause
             ;;
         7)
+            push_with_guidance
+            pause
+            ;;
+        8)
+            clear
+            section_title "远程仓库"
+            ensure_git_repo && git remote -v
+            log "查看 Git 远程仓库"
+            pause
+            ;;
+        9)
+            clear
+            section_title "添加远程仓库"
+            add_or_update_remote
+            pause
+            ;;
+        10)
+            clear
+            section_title "删除远程仓库"
+            ensure_git_repo || { pause; continue; }
+            git remote -v
+            echo
+            read -r -p "请输入要删除的远程名: " remote
+            input_not_empty "$remote" || { pause; continue; }
+            read -r -p "确认删除远程仓库 $remote？[y/N]: " confirm
+            if _confirm_yes "$confirm"; then
+                git remote remove "$remote" && success "远程仓库已删除：$remote"
+                log "删除 Git 远程仓库: $remote"
+            else
+                warning "已取消删除远程仓库。"
+            fi
+            pause
+            ;;
+        11)
+            clear
+            section_title "初始化 Git 仓库"
+            check_git || { pause; continue; }
+            if is_git_repo; then
+                warning "当前目录已经是 Git 仓库。"
+            else
+                git init && success "Git 仓库初始化完成。"
+                log "初始化 Git 仓库"
+            fi
+            pause
+            ;;
+        12)
+            clear
+            section_title "克隆仓库"
             check_git || { pause; continue; }
             read -p "请输入仓库地址: " repo
             input_not_empty "$repo" || { pause; continue; }
@@ -3304,24 +3916,6 @@ do
                 git clone "$repo"
             fi
             log "克隆 Git 仓库: $repo"
-            pause
-            ;;
-        8)
-            clear
-            ensure_git_repo && git --no-pager log --oneline --graph --decorate -n 30
-            log "查看 Git 日志"
-            pause
-            ;;
-        9)
-            clear
-            section_title "初始化 Git 仓库"
-            check_git || { pause; continue; }
-            if is_git_repo; then
-                warning "当前目录已经是 Git 仓库。"
-            else
-                git init && success "Git 仓库初始化完成。"
-                log "初始化 Git 仓库"
-            fi
             pause
             ;;
         0)

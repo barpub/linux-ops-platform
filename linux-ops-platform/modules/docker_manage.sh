@@ -53,18 +53,47 @@ check_docker() {
     install_docker_if_needed
 }
 
+configure_docker_registry() {
+    local mirror
+    local tmp_file
+
+    read -r -p "请输入镜像源地址，例如 https://docker.1ms.run: " mirror
+    input_not_empty "$mirror" || return 1
+
+    tmp_file="$(mktemp)" || return 1
+    cat > "$tmp_file" <<EOF
+{
+  "registry-mirrors": ["$mirror"]
+}
+EOF
+
+    run_or_ask_sudo mkdir -p /etc/docker &&
+    run_or_ask_sudo cp "$tmp_file" /etc/docker/daemon.json &&
+    rm -f "$tmp_file" &&
+    success "Docker 镜像源已写入 /etc/docker/daemon.json"
+
+    if command_exists systemctl; then
+        run_or_ask_sudo systemctl restart docker
+    else
+        run_or_ask_sudo service docker restart
+    fi
+}
+
 show_menu() {
     clear
     echo "========== Docker 管理模块 =========="
     echo "1. 查看 Docker 版本"
     echo "2. 查看容器列表"
     echo "3. 查看镜像列表"
-    echo "4. 启动容器"
-    echo "5. 停止容器"
-    echo "6. 重启容器"
-    echo "7. 查看容器日志"
-    echo "8. 删除容器"
-    echo "9. 删除镜像"
+    echo "4. 拉取镜像"
+    echo "5. 创建并运行容器"
+    echo "6. 启动容器"
+    echo "7. 停止容器"
+    echo "8. 重启容器"
+    echo "9. 查看容器日志"
+    echo "10. 删除容器"
+    echo "11. 删除镜像"
+    echo "12. 配置 Docker 镜像源"
     echo "0. 返回主菜单"
     echo "===================================="
 }
@@ -95,44 +124,80 @@ do
             ;;
         4)
             check_docker || { pause; continue; }
-            read -p "请输入容器名或 ID: " name
-            run_high_risk docker start "$name"
-            log "启动容器: $name"
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            run_or_ask_sudo docker pull "$image"
+            log "拉取 Docker 镜像: $image"
             pause
             ;;
         5)
             check_docker || { pause; continue; }
-            read -p "请输入容器名或 ID: " name
-            run_high_risk docker stop "$name"
-            log "停止容器: $name"
+            read -r -p "请输入镜像名，例如 nginx:latest: " image
+            input_not_empty "$image" || { pause; continue; }
+            read -r -p "请输入容器名称: " name
+            input_not_empty "$name" || { pause; continue; }
+            read -r -p "请输入端口映射，留空则不映射，例如 8080:80: " ports
+            read -r -p "请输入启动命令，留空使用镜像默认命令: " cmd
+            if [ -n "$ports" ] && [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image" $cmd
+            elif [ -n "$ports" ]; then
+                run_or_ask_sudo docker run -d --name "$name" -p "$ports" "$image"
+            elif [ -n "$cmd" ]; then
+                run_or_ask_sudo docker run -d --name "$name" "$image" $cmd
+            else
+                run_or_ask_sudo docker run -d --name "$name" "$image"
+            fi
+            log "创建并运行 Docker 容器: $name ($image)"
             pause
             ;;
         6)
+            check_docker || { pause; continue; }
+            read -p "请输入容器名或 ID: " name
+            run_or_ask_sudo docker start "$name"
+            log "启动容器: $name"
+            pause
+            ;;
+        7)
+            check_docker || { pause; continue; }
+            read -p "请输入容器名或 ID: " name
+            run_or_ask_sudo docker stop "$name"
+            log "停止容器: $name"
+            pause
+            ;;
+        8)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker restart "$name"
             log "重启容器: $name"
             pause
             ;;
-        7)
+        9)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_or_ask_sudo docker logs --tail=100 "$name"
             log "查看容器日志: $name"
             pause
             ;;
-        8)
+        10)
             check_docker || { pause; continue; }
             read -p "请输入容器名或 ID: " name
             run_high_risk docker rm "$name"
             log "删除容器: $name"
             pause
             ;;
-        9)
+        11)
             check_docker || { pause; continue; }
             read -p "请输入镜像名或 ID: " name
             run_high_risk docker rmi "$name"
             log "删除镜像: $name"
+            pause
+            ;;
+        12)
+            clear
+            section_title "配置 Docker 镜像源"
+            check_docker || { pause; continue; }
+            configure_docker_registry
+            log "配置 Docker 镜像源"
             pause
             ;;
         0)

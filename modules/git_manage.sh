@@ -72,6 +72,112 @@ ensure_git_repo() {
     return 1
 }
 
+add_or_update_remote() {
+    local remote
+    local url
+    local confirm
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    read -r -p "请输入远程仓库地址: " url
+    input_not_empty "$url" || return 1
+    if git remote get-url "$remote" >/dev/null 2>&1; then
+        warning "远程仓库 $remote 已存在。"
+        read -r -p "是否覆盖该远程地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git remote set-url "$remote" "$url" && success "远程仓库已更新：$remote -> $url"
+        else
+            warning "已取消添加远程仓库。"
+            return 1
+        fi
+    else
+        git remote add "$remote" "$url" && success "远程仓库已添加：$remote -> $url"
+    fi
+    log "添加/更新 Git 远程仓库: $remote -> $url"
+}
+
+handle_push_failure() {
+    local err_file="$1"
+    local remote="$2"
+    local confirm
+
+    if grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
+        warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
+        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    elif grep -Eqi "Authentication failed|Invalid username or token|Password authentication is not supported|403|Permission to .* denied" "$err_file"; then
+        warning "推送失败：GitHub 认证或权限不足。"
+        echo "HTTPS 推送需要使用 Personal Access Token，不能使用 GitHub 登录密码。"
+        echo "也可以把远程地址改为 SSH，例如 git@github.com:用户名/仓库名.git。"
+        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            add_or_update_remote
+        fi
+    else
+        warning "推送失败，请根据上方 Git 输出检查原因。"
+    fi
+}
+
+push_with_guidance() {
+    local remote
+    local branch
+    local current_branch
+    local tmp_err
+    local ret
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    current_branch=$(git branch --show-current 2>/dev/null)
+    read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+    branch=${branch:-${current_branch:-master}}
+
+    tmp_err="$(mktemp)" || {
+        git push -u "$remote" "$branch"
+        return $?
+    }
+
+    git push -u "$remote" "$branch" 2> >(tee "$tmp_err" >&2)
+    ret=$?
+    if [ "$ret" -ne 0 ]; then
+        handle_push_failure "$tmp_err" "$remote"
+    fi
+    rm -f "$tmp_err"
+    log "Git push: $remote $branch"
+    return "$ret"
+}
+
+commit_with_auto_add() {
+    local msg
+    local confirm
+
+    ensure_git_repo || return 1
+    read -p "请输入提交说明: " msg
+    input_not_empty "$msg" || return 1
+
+    if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+        warning "检测到有未暂存的修改或未跟踪文件。"
+        read -r -p "是否先自动执行 git add .？[Y/n]: " confirm
+        if [ -z "$confirm" ] || _confirm_yes "$confirm"; then
+            git add . || return 1
+            success "已执行 git add ."
+        else
+            warning "已跳过 git add .，将只提交已暂存内容。"
+        fi
+    fi
+
+    if git diff --cached --quiet; then
+        warning "没有可提交的暂存内容。"
+        return 1
+    fi
+
+    git commit -m "$msg"
+    log "Git commit: $msg"
+}
+
 show_menu() {
     clear
     echo "========== Git 管理模块 =========="
@@ -83,8 +189,10 @@ show_menu() {
     echo "6. 提交代码"
     echo "7. 推送代码"
     echo "8. 查看远程仓库"
-    echo "9. 初始化 Git 仓库"
-    echo "10. 克隆仓库"
+    echo "9. 添加远程仓库"
+    echo "10. 删除远程仓库"
+    echo "11. 初始化 Git 仓库"
+    echo "12. 克隆仓库"
     echo "0. 返回主菜单"
     echo "================================"
 }
@@ -130,15 +238,11 @@ do
             pause
             ;;
         6)
-            read -p "请输入提交说明: " msg
-            input_not_empty "$msg" || { pause; continue; }
-            ensure_git_repo && git commit -m "$msg"
-            log "Git commit: $msg"
+            commit_with_auto_add
             pause
             ;;
         7)
-            ensure_git_repo && git push
-            log "Git push"
+            push_with_guidance
             pause
             ;;
         8)
@@ -150,6 +254,29 @@ do
             ;;
         9)
             clear
+            section_title "添加远程仓库"
+            add_or_update_remote
+            pause
+            ;;
+        10)
+            clear
+            section_title "删除远程仓库"
+            ensure_git_repo || { pause; continue; }
+            git remote -v
+            echo
+            read -r -p "请输入要删除的远程名: " remote
+            input_not_empty "$remote" || { pause; continue; }
+            read -r -p "确认删除远程仓库 $remote？[y/N]: " confirm
+            if _confirm_yes "$confirm"; then
+                git remote remove "$remote" && success "远程仓库已删除：$remote"
+                log "删除 Git 远程仓库: $remote"
+            else
+                warning "已取消删除远程仓库。"
+            fi
+            pause
+            ;;
+        11)
+            clear
             section_title "初始化 Git 仓库"
             check_git || { pause; continue; }
             if is_git_repo; then
@@ -160,7 +287,7 @@ do
             fi
             pause
             ;;
-        10)
+        12)
             clear
             section_title "克隆仓库"
             check_git || { pause; continue; }
