@@ -355,6 +355,7 @@ lazy_deploy_container() {
     check_docker || return 1
 
     section_title "懒人一键部署容器"
+    task_begin "Docker 懒人一键部署容器"
     read -r -p "请输入镜像名，例如 nginx:latest: " image
     input_not_empty "$image" || return 1
     read -r -p "请输入容器名称: " name
@@ -371,9 +372,14 @@ lazy_deploy_container() {
     restart_policy=${restart_policy:-unless-stopped}
     read -r -p "请输入启动命令，留空使用镜像默认命令: " cmd
 
+    task_step 1 5 "拉取镜像"
     info "开始拉取镜像：$image"
-    docker_cmd pull "$image" || return 1
+    if ! docker_cmd pull "$image"; then
+        task_fail "镜像拉取失败"
+        return 1
+    fi
 
+    task_step 2 5 "检查同名容器"
     if docker_cmd inspect "$name" >/dev/null 2>&1; then
         warning "容器已存在：$name"
         read -r -p "是否停止并删除旧容器后重新部署？[y/N]: " confirm
@@ -385,6 +391,7 @@ lazy_deploy_container() {
         fi
     fi
 
+    task_step 3 5 "生成 docker run 参数"
     run_args=(run -d --name "$name" --restart "$restart_policy")
 
     for item in ${ports//,/ }; do
@@ -408,19 +415,28 @@ lazy_deploy_container() {
 
     run_args+=("$image")
 
+    task_step 4 5 "启动容器"
     if [ -n "$cmd" ]; then
         read -r -a cmd_args <<< "$cmd"
-        docker_cmd "${run_args[@]}" "${cmd_args[@]}" || return 1
+        if ! docker_cmd "${run_args[@]}" "${cmd_args[@]}"; then
+            task_fail "容器启动失败"
+            return 1
+        fi
     else
-        docker_cmd "${run_args[@]}" || return 1
+        if ! docker_cmd "${run_args[@]}"; then
+            task_fail "容器启动失败"
+            return 1
+        fi
     fi
 
+    task_step 5 5 "查看容器状态和最近日志"
     success "容器部署完成：$name"
     echo
     docker_cmd ps --filter "name=^/${name}$"
     echo
     section_title "最近日志"
     docker_cmd logs --tail 30 "$name"
+    task_done "Docker 容器部署完成：$name"
     log "Docker 懒人部署容器: $name ($image)"
 }
 

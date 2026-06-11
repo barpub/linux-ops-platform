@@ -123,6 +123,46 @@ show_compact_bar() {
     printf "] %3s%%" "$percent"
 }
 
+task_begin() {
+    local title="$1"
+
+    echo
+    ui_badge "开始" "$BG_BLUE"
+    printf " %b%s%b\n" "$BOLD" "$title" "$RESET"
+    ui_line
+}
+
+task_step() {
+    local current="$1"
+    local total="$2"
+    local text="$3"
+    local percent=0
+
+    if [ "$total" -gt 0 ]; then
+        percent=$((current * 100 / total))
+    fi
+
+    printf "%b[%2s/%-2s]%b " "$BOLD" "$current" "$total" "$RESET"
+    show_compact_bar "$percent" 20
+    printf " %s\n" "$text"
+}
+
+task_done() {
+    local text="${1:-操作完成}"
+
+    ui_line
+    ui_badge "完成" "$BG_GREEN"
+    printf " %b%s%b\n" "$BOLD" "$text" "$RESET"
+}
+
+task_fail() {
+    local text="${1:-操作失败}"
+
+    ui_line
+    ui_badge "失败" "$BG_RED"
+    printf " %b%s%b\n" "$BOLD" "$text" "$RESET"
+}
+
 success() {
     echo -e "${GREEN}$1${RESET}"
 }

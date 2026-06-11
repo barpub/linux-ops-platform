@@ -452,19 +452,24 @@ lazy_commit_push() {
         section_title "懒人提交并推送"
         echo "当前目录：$(pwd)"
         echo
+        task_begin "Git 懒人提交并推送"
+        task_step 1 5 "检查 Git 仓库"
 
         ensure_git_repo || exit 1
 
+        task_step 2 5 "检查远程仓库"
         if ! git remote | grep -q .; then
             warning "当前仓库还没有配置远程仓库。"
             add_or_update_remote || exit 1
         fi
 
+        task_step 3 5 "扫描本地变更"
         echo "当前变更："
         git status --short
         echo
 
         if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+            task_step 4 5 "暂存并提交变更"
             git add . || exit 1
             default_msg="update: $(date '+%Y-%m-%d %H:%M:%S')"
             read -r -p "请输入提交说明，留空使用：$default_msg: " msg
@@ -479,6 +484,7 @@ lazy_commit_push() {
             warning "没有检测到文件变更，跳过 add/commit。"
         fi
 
+        task_step 5 5 "上传到远程仓库"
         echo
         echo "上传方式："
         echo "1. 普通推送（失败后再选择处理方式）"
@@ -491,9 +497,19 @@ lazy_commit_push() {
             current_branch=$(git branch --show-current 2>/dev/null)
             read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
             branch=${branch:-${current_branch:-master}}
-            force_push_branch "$remote" "$branch" 1
+            if force_push_branch "$remote" "$branch" 1; then
+                task_done "Git 强制覆盖远程完成"
+            else
+                task_fail "Git 强制覆盖远程失败"
+                exit 1
+            fi
         else
-            push_with_guidance
+            if push_with_guidance; then
+                task_done "Git 推送完成"
+            else
+                task_fail "Git 推送失败"
+                exit 1
+            fi
         fi
     )
 }
