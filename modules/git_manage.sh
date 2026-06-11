@@ -331,6 +331,69 @@ pull_rebase_interactive() {
     pull_rebase_branch "$remote" "$branch"
 }
 
+force_push_overwrite_remote() {
+    local remote
+    local branch
+    local current_branch
+    local confirm
+    local backup_branch
+
+    ensure_git_repo || return 1
+
+    warning "该操作会用本地当前代码覆盖远程分支历史。"
+    echo "适用场景：远程仓库是旧代码、初始 README，或你确认远程内容都不要了。"
+    echo "不适用场景：远程分支上有别人需要保留的提交。"
+    echo
+
+    if rebase_in_progress; then
+        warning "检测到当前正处于 rebase 状态，必须先中止 rebase 才能强制覆盖远程。"
+        read -r -p "是否执行 git rebase --abort？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git rebase --abort || return 1
+        else
+            warning "已取消强制覆盖。"
+            return 1
+        fi
+    fi
+
+    current_branch=$(git branch --show-current 2>/dev/null)
+    if [ -z "$current_branch" ]; then
+        backup_branch="backup-before-force-push-$(date '+%Y%m%d%H%M%S')"
+        warning "当前处于 detached HEAD，将先创建备份分支：$backup_branch"
+        git branch "$backup_branch" || return 1
+        read -r -p "请输入要覆盖的本地/远程分支名，默认 master: " branch
+        branch=${branch:-master}
+        git switch -C "$branch" || return 1
+    else
+        read -r -p "请输入要覆盖的分支名，默认当前分支 $current_branch: " branch
+        branch=${branch:-$current_branch}
+        if [ "$branch" != "$current_branch" ]; then
+            git switch "$branch" 2>/dev/null || git switch -C "$branch" || return 1
+        fi
+    fi
+
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+
+    echo
+    warning "即将执行：git push --force-with-lease $remote $branch"
+    read -r -p "确认用本地 $branch 覆盖远程 $remote/$branch？请输入 YES 继续: " confirm
+    if [ "$confirm" != "YES" ]; then
+        warning "已取消强制覆盖。"
+        return 1
+    fi
+
+    git push --force-with-lease "$remote" "$branch"
+    local ret=$?
+    if [ "$ret" -eq 0 ]; then
+        success "远程分支已被本地版本覆盖：$remote/$branch"
+        log "Git force-with-lease push: $remote $branch"
+    else
+        error "强制覆盖失败。请检查认证、远程地址或分支保护设置。"
+    fi
+    return "$ret"
+}
+
 lazy_commit_push() {
     local repo_dir
     local msg
@@ -428,6 +491,7 @@ show_menu() {
     echo "12. 克隆仓库"
     echo "13. 拉取并变基"
     echo "14. 懒人提交并推送"
+    echo "15. 强制覆盖远程分支"
     echo "0. 返回主菜单"
     echo "================================"
 }
@@ -546,6 +610,12 @@ do
         14)
             clear
             lazy_commit_push
+            pause
+            ;;
+        15)
+            clear
+            section_title "强制覆盖远程分支"
+            force_push_overwrite_remote
             pause
             ;;
         0)
