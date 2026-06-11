@@ -48,6 +48,11 @@ do
         2)
             read -p "请输入新用户名: " username
             input_not_empty "$username" || { pause; continue; }
+            if ! is_valid_name "$username"; then
+                error "用户名格式错误。请使用小写字母、数字、下划线或短横线，并以字母或下划线开头。"
+                pause
+                continue
+            fi
             if id "$username" >/dev/null 2>&1; then
                 error "用户已存在！"
             else
@@ -59,6 +64,11 @@ do
         3)
             read -p "请输入要删除的用户名: " username
             input_not_empty "$username" || { pause; continue; }
+            if [ "$username" = "root" ] || [ "$username" = "$(whoami)" ]; then
+                error "拒绝删除 root 或当前登录用户。"
+                pause
+                continue
+            fi
             if id "$username" >/dev/null 2>&1; then
                 read -p "是否同时删除家目录？[y/N]: " yn
                 if [[ "$yn" == "y" || "$yn" == "Y" ]]; then
@@ -89,6 +99,11 @@ do
         5)
             read -p "请输入用户组名: " groupname
             input_not_empty "$groupname" || { pause; continue; }
+            if ! is_valid_name "$groupname"; then
+                error "用户组名格式错误。请使用小写字母、数字、下划线或短横线，并以字母或下划线开头。"
+                pause
+                continue
+            fi
             if getent group "$groupname" >/dev/null; then
                 error "用户组已存在！"
             else
@@ -102,6 +117,11 @@ do
             read -p "请输入用户组名: " groupname
             input_not_empty "$username" || { pause; continue; }
             input_not_empty "$groupname" || { pause; continue; }
+            if ! is_valid_name "$username" || ! is_valid_name "$groupname"; then
+                error "用户名或用户组名格式错误。"
+                pause
+                continue
+            fi
             if id "$username" >/dev/null 2>&1 && getent group "$groupname" >/dev/null; then
                 if run_root_high_risk usermod -aG "$groupname" "$username"; then
                     success "已将 $username 加入 $groupname"

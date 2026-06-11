@@ -97,12 +97,169 @@ add_or_update_remote() {
     log "添加/更新 Git 远程仓库: $remote -> $url"
 }
 
+rebase_in_progress() {
+    [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-apply 2>/dev/null)" ]
+}
+
+continue_rebase_keep_local() {
+    local conflicts
+    local file
+    local ret
+
+    while rebase_in_progress; do
+        conflicts=$(git diff --name-only --diff-filter=U)
+
+        if [ -n "$conflicts" ]; then
+            echo "将对以下冲突文件保留本地版本："
+            echo "$conflicts"
+            echo
+
+            while IFS= read -r file; do
+                [ -z "$file" ] && continue
+                git checkout --theirs -- "$file" 2>/dev/null || git checkout --ours -- "$file" 2>/dev/null || return 1
+                git add -- "$file" || return 1
+            done <<EOF
+$conflicts
+EOF
+        fi
+
+        GIT_EDITOR=true git rebase --continue
+        ret=$?
+        if [ "$ret" -ne 0 ]; then
+            if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                return "$ret"
+            fi
+        fi
+    done
+
+    return 0
+}
+
+handle_rebase_conflicts() {
+    local choice
+
+    if ! rebase_in_progress; then
+        return 1
+    fi
+
+    warning "当前处于 rebase 冲突状态。"
+    echo "冲突文件："
+    git diff --name-only --diff-filter=U
+    echo
+    echo "1. 保留本地版本并继续 rebase（适合用本地项目覆盖 GitHub 初始文件）"
+    echo "2. 放弃本次 rebase，回到拉取前状态"
+    echo "3. 我手动处理"
+    read -r -p "请选择处理方式 [1/2/3]: " choice
+
+    case "$choice" in
+        1)
+            continue_rebase_keep_local
+            return $?
+            ;;
+        2)
+            git rebase --abort
+            warning "已放弃本次 rebase。"
+            return 1
+            ;;
+        *)
+            echo "请手动处理冲突后执行："
+            echo "git add ."
+            echo "git rebase --continue"
+            echo "git push -u origin master"
+            return 1
+            ;;
+    esac
+}
+
+pull_rebase_branch() {
+    local remote="$1"
+    local branch="$2"
+    local confirm
+    local stash_created=0
+    local stash_name
+
+    ensure_git_repo || return 1
+
+    if ! git diff --quiet || ! git diff --cached --quiet || [ -n "$(git ls-files --others --exclude-standard)" ] || [ -n "$(git ls-files --others --ignored --exclude-standard)" ]; then
+        stash_name="ops-platform-auto-stash-$(date '+%Y%m%d%H%M%S')"
+        warning "检测到工作区有未提交或未跟踪内容，将先临时保存，避免 pull --rebase 被阻塞。"
+        git stash push --all -m "$stash_name" >/dev/null 2>&1
+        if [ "$?" -eq 0 ]; then
+            stash_created=1
+        else
+            error "临时保存工作区失败，请先手动处理未提交文件后再重试。"
+            return 1
+        fi
+    fi
+
+    info "执行：git pull --rebase $remote $branch"
+    git pull --rebase "$remote" "$branch"
+    local ret=$?
+
+    if [ "$ret" -ne 0 ]; then
+        error "拉取并变基失败。"
+        if rebase_in_progress; then
+            handle_rebase_conflicts
+            ret=$?
+        fi
+    fi
+
+    if [ "$ret" -ne 0 ] && ! rebase_in_progress; then
+        echo "如果上方提示 unrelated histories，说明本地仓库和远程仓库是分别初始化的。"
+        read -r -p "是否使用 --allow-unrelated-histories 重试？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            git pull --rebase --allow-unrelated-histories "$remote" "$branch"
+            ret=$?
+            if [ "$ret" -ne 0 ] && rebase_in_progress; then
+                handle_rebase_conflicts
+                ret=$?
+            fi
+        fi
+    fi
+
+    if [ "$stash_created" -eq 1 ]; then
+        if [ "$ret" -eq 0 ]; then
+            info "正在恢复 pull 前临时保存的工作区内容。"
+            git stash pop >/dev/null 2>&1
+            if [ "$?" -ne 0 ]; then
+                warning "临时内容恢复时出现冲突或被远程文件覆盖，已保留在 stash 中。"
+                echo "可稍后执行：git stash list"
+                echo "再按需执行：git stash pop"
+            fi
+        else
+            warning "pull --rebase 未成功，临时保存内容仍保留在 stash 中。"
+            echo "可稍后执行：git stash list"
+            echo "再按需执行：git stash pop"
+        fi
+    fi
+
+    if [ "$ret" -ne 0 ]; then
+        echo "如果提示冲突，请按下面步骤处理："
+        echo "1. 打开冲突文件，手动保留正确内容"
+        echo "2. 执行：git add ."
+        echo "3. 执行：git rebase --continue"
+        echo "4. 完成后重新推送"
+    fi
+
+    log "Git pull --rebase: $remote $branch"
+    return "$ret"
+}
+
 handle_push_failure() {
     local err_file="$1"
     local remote="$2"
+    local branch="$3"
     local confirm
 
-    if grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
+    if grep -Eqi "fetch first|non-fast-forward|Updates were rejected|failed to push some refs" "$err_file"; then
+        warning "推送被拒绝：远程分支包含本地没有的提交。"
+        echo "建议先执行 git pull --rebase $remote $branch，把远程提交接到本地提交前面，再重新推送。"
+        read -r -p "是否现在自动执行 pull --rebase 并重试推送？[y/N]: " confirm
+        if _confirm_yes "$confirm"; then
+            pull_rebase_branch "$remote" "$branch" || return 1
+            return 2
+        fi
+    elif grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
         warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
         read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
         if _confirm_yes "$confirm"; then
@@ -143,11 +300,87 @@ push_with_guidance() {
     git push -u "$remote" "$branch" 2> >(tee "$tmp_err" >&2)
     ret=$?
     if [ "$ret" -ne 0 ]; then
-        handle_push_failure "$tmp_err" "$remote"
+        handle_push_failure "$tmp_err" "$remote" "$branch"
+        case "$?" in
+            2)
+                info "重新推送：git push -u $remote $branch"
+                git push -u "$remote" "$branch"
+                ret=$?
+                ;;
+            *)
+                ret=1
+                ;;
+        esac
     fi
     rm -f "$tmp_err"
     log "Git push: $remote $branch"
     return "$ret"
+}
+
+pull_rebase_interactive() {
+    local remote
+    local branch
+    local current_branch
+
+    ensure_git_repo || return 1
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+    current_branch=$(git branch --show-current 2>/dev/null)
+    read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+    branch=${branch:-${current_branch:-master}}
+    pull_rebase_branch "$remote" "$branch"
+}
+
+lazy_commit_push() {
+    local repo_dir
+    local msg
+    local default_msg
+
+    check_git || return 1
+    read -r -p "请输入要上传的 Git 仓库路径，留空表示当前目录: " repo_dir
+    repo_dir=${repo_dir:-.}
+    repo_dir="${repo_dir/#\~/$HOME}"
+
+    if [ ! -d "$repo_dir" ]; then
+        error "目录不存在：$repo_dir"
+        return 1
+    fi
+
+    (
+        cd "$repo_dir" || exit 1
+
+        section_title "懒人提交并推送"
+        echo "当前目录：$(pwd)"
+        echo
+
+        ensure_git_repo || exit 1
+
+        if ! git remote | grep -q .; then
+            warning "当前仓库还没有配置远程仓库。"
+            add_or_update_remote || exit 1
+        fi
+
+        echo "当前变更："
+        git status --short
+        echo
+
+        if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+            git add . || exit 1
+            default_msg="update: $(date '+%Y-%m-%d %H:%M:%S')"
+            read -r -p "请输入提交说明，留空使用：$default_msg: " msg
+            msg=${msg:-$default_msg}
+
+            if git diff --cached --quiet; then
+                warning "没有可提交的暂存内容，跳过提交。"
+            else
+                git commit -m "$msg" || exit 1
+            fi
+        else
+            warning "没有检测到文件变更，跳过 add/commit。"
+        fi
+
+        push_with_guidance
+    )
 }
 
 commit_with_auto_add() {
@@ -193,6 +426,8 @@ show_menu() {
     echo "10. 删除远程仓库"
     echo "11. 初始化 Git 仓库"
     echo "12. 克隆仓库"
+    echo "13. 拉取并变基"
+    echo "14. 懒人提交并推送"
     echo "0. 返回主菜单"
     echo "================================"
 }
@@ -300,6 +535,17 @@ do
                 git clone "$repo"
             fi
             log "克隆 Git 仓库: $repo"
+            pause
+            ;;
+        13)
+            clear
+            section_title "拉取并变基"
+            pull_rebase_interactive
+            pause
+            ;;
+        14)
+            clear
+            lazy_commit_push
             pause
             ;;
         0)

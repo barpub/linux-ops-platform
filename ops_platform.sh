@@ -4,43 +4,35 @@ BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$BASE_DIR/common.sh"
 
 show_main_menu() {
-    clear
-    echo "=========================================="
-    echo "             Linux 运维管理平台"
-    echo "=========================================="
-    echo " 1. 系统信息与监控"
-    echo "------------------------------------------"
-    echo " 2. 用户管理"
-    echo " 3. 文件管理"
-    echo " 4. 进程管理"
-    echo " 5. 网络管理"
-    echo " 6. 软件管理"
-    echo " 7. 定时任务管理"
-    echo " 8. 安全管理"
-    echo " 9. Docker 管理"
-    echo "10. Git 管理"
-    echo "------------------------------------------"
-    echo " 0. 退出系统"
-    echo "=========================================="
+    ui_header "Linux 运维管理平台" "系统巡检、基础运维、服务排查和常用工具"
+    ui_menu_item "1" "系统信息与监控" "主机、CPU、内存、磁盘、日志" "$BG_BLUE"
+    ui_line
+    ui_menu_item "2" "用户管理" "用户、用户组、登录记录" "$BG_CYAN"
+    ui_menu_item "3" "文件管理" "文件、目录、权限、磁盘占用" "$BG_GREEN"
+    ui_menu_item "4" "进程管理" "排序、查找、终止、可视化面板" "$BG_MAGENTA"
+    ui_menu_item "5" "网络管理" "IP、路由、端口、DNS、下载测试" "$BG_BLUE"
+    ui_menu_item "6" "软件管理" "软件源、安装、卸载、查询" "$BG_YELLOW"
+    ui_menu_item "7" "定时任务管理" "crontab 和系统 cron" "$BG_CYAN"
+    ui_menu_item "8" "安全管理" "登录、端口、防火墙、SSH" "$BG_RED"
+    ui_menu_item "9" "Docker 管理" "镜像、容器、日志、磁盘占用" "$BG_BLUE"
+    ui_menu_item "10" "Git 管理" "状态、提交、分支、远程仓库" "$BG_GREEN"
+    ui_line
+    ui_menu_item "0" "退出系统" "" "$BG_WHITE"
 }
 
 show_system_menu() {
-    clear
-    echo "=========================================="
-    echo "             系统信息与监控"
-    echo "=========================================="
-    echo " 1. 项目信息"
-    echo " 2. 当前用户信息"
-    echo " 3. 系统基础信息"
-    echo " 4. 实时系统状态"
-    echo " 5. 磁盘使用详情"
-    echo " 6. 内存使用详情"
-    echo " 7. 进程查看"
-    echo " 8. 网络信息"
-    echo " 9. 系统日志查看"
-    echo "------------------------------------------"
-    echo " 0. 返回主菜单"
-    echo "=========================================="
+    ui_header "系统信息与监控" "快速查看服务器关键状态"
+    ui_menu_item "1" "项目信息" "名称、类型、日志路径" "$BG_BLUE"
+    ui_menu_item "2" "当前用户信息" "UID、GID、用户组、终端" "$BG_CYAN"
+    ui_menu_item "3" "系统基础信息" "主机、内核、架构、发行版" "$BG_GREEN"
+    ui_menu_item "4" "实时系统状态" "CPU、内存、磁盘、负载" "$BG_MAGENTA"
+    ui_menu_item "5" "磁盘使用详情" "分区、挂载点、占用率" "$BG_YELLOW"
+    ui_menu_item "6" "内存使用详情" "总量、已用、可用、状态" "$BG_CYAN"
+    ui_menu_item "7" "进程查看" "CPU 排序进程列表" "$BG_BLUE"
+    ui_menu_item "8" "网络信息" "地址、路由、监听端口" "$BG_GREEN"
+    ui_menu_item "9" "系统日志查看" "syslog/messages/journalctl" "$BG_RED"
+    ui_line
+    ui_menu_item "0" "返回主菜单" "" "$BG_WHITE"
 }
 
 show_project_info() {
@@ -88,12 +80,69 @@ show_system_basic_info() {
     log "查看系统基础信息"
 }
 
+get_cpu_usage() {
+    local cpu user nice system idle iowait irq softirq steal guest guest_nice
+    local idle1 total1 idle2 total2 idle_delta total_delta
+
+    if [ ! -r /proc/stat ]; then
+        echo 0
+        return
+    fi
+
+    read -r cpu user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
+    idle1=$((idle + iowait))
+    total1=$((user + nice + system + idle + iowait + irq + softirq + steal))
+
+    sleep 1
+
+    read -r cpu user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
+    idle2=$((idle + iowait))
+    total2=$((user + nice + system + idle + iowait + irq + softirq + steal))
+
+    idle_delta=$((idle2 - idle1))
+    total_delta=$((total2 - total1))
+
+    if [ "$total_delta" -le 0 ]; then
+        echo 0
+    else
+        echo $(((100 * (total_delta - idle_delta)) / total_delta))
+    fi
+}
+
 show_realtime_status() {
+    local cpu_usage
+    local mem_total
+    local mem_used
+    local mem_percent
+    local disk_percent
+
     clear
     section_title "实时系统状态"
     echo "说明："
     echo "下面显示一次性系统状态快照。"
     echo
+
+    cpu_usage=$(get_cpu_usage)
+    mem_total=$(free -m | awk '/^Mem:/ {print $2}')
+    mem_used=$(free -m | awk '/^Mem:/ {print $3}')
+    if [ -n "$mem_total" ] && [ "$mem_total" -gt 0 ]; then
+        mem_percent=$((mem_used * 100 / mem_total))
+    else
+        mem_percent=0
+    fi
+    disk_percent=$(df -P / 2>/dev/null | awk 'NR==2 {gsub("%", "", $5); print $5}')
+    [ -z "$disk_percent" ] && disk_percent=0
+
+    printf "%-14s ：" "CPU 使用率"
+    show_percent_bar "$cpu_usage"
+    printf "%-14s ：" "内存使用率"
+    show_percent_bar "$mem_percent"
+    printf "%-14s ：" "根分区使用率"
+    show_percent_bar "$disk_percent"
+    echo "系统负载      ：$(uptime 2>/dev/null | awk -F'load average:' '{print $2}' | sed 's/^ *//')"
+    echo "运行时间      ：$(uptime -p 2>/dev/null || uptime)"
+    echo
+    section_title "进程快照"
     log "查看实时系统状态"
     top -bn1 | head -n 20
 }
@@ -292,7 +341,7 @@ system_menu_loop() {
             1) show_project_info; pause ;;
             2) show_current_user_info; pause ;;
             3) show_system_basic_info; pause ;;
-            4) show_realtime_status ;;
+            4) show_realtime_status; pause ;;
             5) show_disk_info; pause ;;
             6) show_memory_info; pause ;;
             7) show_process_info; pause ;;

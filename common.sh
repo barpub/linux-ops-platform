@@ -7,7 +7,20 @@ RED="\033[31m"
 GREEN="\033[32m"
 YELLOW="\033[33m"
 BLUE="\033[34m"
+MAGENTA="\033[35m"
 CYAN="\033[36m"
+BLACK="\033[30m"
+WHITE="\033[37m"
+BOLD="\033[1m"
+DIM="\033[2m"
+BG_RED="\033[41m"
+BG_GREEN="\033[42m"
+BG_YELLOW="\033[43m"
+BG_BLUE="\033[44m"
+BG_MAGENTA="\033[45m"
+BG_CYAN="\033[46m"
+BG_WHITE="\033[47m"
+BG_GRAY="\033[100m"
 RESET="\033[0m"
 
 log() {
@@ -23,9 +36,91 @@ pause() {
 
 section_title() {
     echo
-    echo "=========================================="
-    echo " $1"
-    echo "=========================================="
+    echo -e "${BOLD}${CYAN}==========================================${RESET}"
+    echo -e " ${BOLD}$1${RESET}"
+    echo -e "${BOLD}${CYAN}==========================================${RESET}"
+}
+
+ui_line() {
+    printf "%b\n" "${DIM}──────────────────────────────────────────${RESET}"
+}
+
+ui_header() {
+    local title="$1"
+    local subtitle="${2:-}"
+
+    clear
+    echo -e "${BG_BLUE}${WHITE}${BOLD}  $title  ${RESET}"
+    [ -n "$subtitle" ] && echo -e "${DIM}$subtitle${RESET}"
+    ui_line
+}
+
+ui_menu_item() {
+    local number="$1"
+    local title="$2"
+    local desc="${3:-}"
+    local color="${4:-$BG_CYAN}"
+    local fg="$WHITE"
+
+    [ "$color" = "$BG_WHITE" ] && fg="$BLACK"
+    printf " %b %2s %b %b%-18s%b %s\n" "$color$fg$BOLD" "$number" "$RESET" "$BOLD" "$title" "$RESET" "$desc"
+}
+
+ui_badge() {
+    local text="$1"
+    local color="${2:-$BG_BLUE}"
+    local fg="$WHITE"
+
+    [ "$color" = "$BG_WHITE" ] && fg="$BLACK"
+    printf "%b %s %b" "$color$fg$BOLD" "$text" "$RESET"
+}
+
+bar_color_for_percent() {
+    local percent="$1"
+
+    percent=${percent%.*}
+    if ! [[ "$percent" =~ ^[0-9]+$ ]]; then
+        percent=0
+    fi
+
+    if [ "$percent" -lt 60 ]; then
+        printf "%b" "$GREEN"
+    elif [ "$percent" -lt 80 ]; then
+        printf "%b" "$YELLOW"
+    else
+        printf "%b" "$RED"
+    fi
+}
+
+show_compact_bar() {
+    local percent="$1"
+    local width="${2:-24}"
+    local filled
+    local empty
+    local color
+
+    percent=${percent%.*}
+    if ! [[ "$percent" =~ ^[0-9]+$ ]]; then
+        percent=0
+    fi
+    [ "$percent" -lt 0 ] && percent=0
+    [ "$percent" -gt 100 ] && percent=100
+
+    filled=$((percent * width / 100))
+    if [ "$percent" -gt 0 ] && [ "$filled" -eq 0 ]; then
+        filled=1
+    fi
+    empty=$((width - filled))
+    color="$(bar_color_for_percent "$percent")"
+
+    printf "["
+    for ((i=0; i<filled; i++)); do
+        printf "%b█%b" "$color$BOLD" "$RESET"
+    done
+    for ((i=0; i<empty; i++)); do
+        printf "%b░%b" "$DIM" "$RESET"
+    done
+    printf "] %3s%%" "$percent"
 }
 
 success() {
@@ -50,6 +145,39 @@ input_not_empty() {
         return 1
     fi
     return 0
+}
+
+is_positive_integer() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+
+is_valid_name() {
+    [[ "$1" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]]
+}
+
+is_valid_mode() {
+    [[ "$1" =~ ^[0-7]{3,4}$ ]]
+}
+
+is_dangerous_path() {
+    local path="$1"
+    local normalized
+
+    normalized="${path%/}"
+
+    case "$normalized" in
+        ""|"/"|"."|".."|"~"|"$HOME"|"/home"|"/root"|"/etc"|"/usr"|"/bin"|"/sbin"|"/var"|"/tmp"|"/boot"|"/dev"|"/proc"|"/sys")
+            return 0
+            ;;
+    esac
+
+    case "$path" in
+        *".."*|*'*'*|*'?'*)
+            return 0
+            ;;
+    esac
+
+    return 1
 }
 
 require_root() {
@@ -82,24 +210,19 @@ show_percent_bar() {
     fi
 
     filled=$((percent * width / 100))
+    if [ "$percent" -gt 0 ] && [ "$filled" -eq 0 ]; then
+        filled=1
+    fi
     empty=$((width - filled))
 
-    if [ "$percent" -lt 60 ]; then
-        color="$GREEN"
-    elif [ "$percent" -lt 80 ]; then
-        color="$YELLOW"
-    else
-        color="$RED"
-    fi
+    color="$(bar_color_for_percent "$percent")"
 
     printf "["
-    printf "${color}"
     for ((i=0; i<filled; i++)); do
-        printf "#"
+        printf "%b█%b" "$color$BOLD" "$RESET"
     done
-    printf "${RESET}"
     for ((i=0; i<empty; i++)); do
-        printf "-"
+        printf "%b░%b" "$DIM" "$RESET"
     done
     printf "] %3s%%\n" "$percent"
 }

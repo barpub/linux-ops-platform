@@ -28,6 +28,59 @@ show_menu() {
     echo "================================="
 }
 
+paginate_file() {
+    local file="$1"
+    local title="$2"
+    local page_size="${3:-30}"
+    local total_lines
+    local total_pages
+    local page=1
+    local start
+    local end
+    local input
+
+    total_lines=$(wc -l < "$file")
+    total_lines=${total_lines//[[:space:]]/}
+
+    if [ "$total_lines" -eq 0 ]; then
+        warning "没有可显示的内容。"
+        return
+    fi
+
+    total_pages=$(((total_lines + page_size - 1) / page_size))
+
+    while true; do
+        clear
+        section_title "$title"
+        echo "共 ${total_lines} 行，第 ${page}/${total_pages} 页，每页 ${page_size} 行。"
+        echo
+
+        start=$(((page - 1) * page_size + 1))
+        end=$((page * page_size))
+        sed -n "${start},${end}p" "$file"
+
+        echo
+        read -r -p "回车下一页，p 上一页，q 返回: " input
+        case "$input" in
+            q|Q) break ;;
+            p|P)
+                if [ "$page" -gt 1 ]; then
+                    page=$((page - 1))
+                fi
+                ;;
+            *)
+                if [ "$page" -lt "$total_pages" ]; then
+                    page=$((page + 1))
+                else
+                    warning "已经是最后一页。"
+                    read -r -p "按回车返回: " input
+                    break
+                fi
+                ;;
+        esac
+    done
+}
+
 while true
 do
     show_menu
@@ -93,14 +146,16 @@ do
             ;;
         6)
             clear
-            section_title "已安装软件"
-            echo "说明：显示前 100 个已安装软件包。"
-            echo
+            tmp_file="$(mktemp)" || { error "无法创建临时文件"; pause; continue; }
             case "$pm" in
-                apt) dpkg -l | head -n 100 ;;
-                yum|dnf) rpm -qa | head -n 100 ;;
+                apt) dpkg -l > "$tmp_file" ;;
+                yum|dnf) rpm -qa | sort > "$tmp_file" ;;
                 *) error "未知包管理器" ;;
             esac
+            if [ -s "$tmp_file" ]; then
+                paginate_file "$tmp_file" "已安装软件" 30
+            fi
+            rm -f "$tmp_file"
             log "查看已安装软件"
             pause
             ;;

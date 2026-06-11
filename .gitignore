@@ -1,0 +1,9 @@
+logs/*.log
+*.bak
+*.bak.*
+backup_*/
+backup_sudo_logic_*/
+backup_before_*.zip
+dist/
+.DS_Store
+Thumbs.db
