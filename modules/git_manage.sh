@@ -249,28 +249,41 @@ handle_push_failure() {
     local err_file="$1"
     local remote="$2"
     local branch="$3"
-    local confirm
+    local choice
 
     if grep -Eqi "fetch first|non-fast-forward|Updates were rejected|failed to push some refs" "$err_file"; then
         warning "推送被拒绝：远程分支包含本地没有的提交。"
-        echo "建议先执行 git pull --rebase $remote $branch，把远程提交接到本地提交前面，再重新推送。"
-        read -r -p "是否现在自动执行 pull --rebase 并重试推送？[y/N]: " confirm
-        if _confirm_yes "$confirm"; then
-            pull_rebase_branch "$remote" "$branch" || return 1
-            return 2
-        fi
+        echo "请选择处理方式："
+        echo "1. 自动 pull --rebase 后重试推送（保留远程历史）"
+        echo "2. 强制覆盖远程分支（用本地当前代码替换远程旧代码）"
+        echo "3. 取消"
+        read -r -p "请输入选项 [1/2/3]: " choice
+        case "$choice" in
+            1)
+                pull_rebase_branch "$remote" "$branch" || return 1
+                return 2
+                ;;
+            2)
+                force_push_branch "$remote" "$branch" 1
+                return $?
+                ;;
+            *)
+                warning "已取消推送。"
+                return 1
+                ;;
+        esac
     elif grep -Eqi "does not appear to be a git repository|No such remote|Repository not found" "$err_file"; then
         warning "推送失败：远程仓库未配置、地址错误或仓库不存在。"
-        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " confirm
-        if _confirm_yes "$confirm"; then
+        read -r -p "是否现在进入添加/更新远程仓库？[y/N]: " choice
+        if _confirm_yes "$choice"; then
             add_or_update_remote
         fi
     elif grep -Eqi "Authentication failed|Invalid username or token|Password authentication is not supported|403|Permission to .* denied" "$err_file"; then
         warning "推送失败：GitHub 认证或权限不足。"
         echo "HTTPS 推送需要使用 Personal Access Token，不能使用 GitHub 登录密码。"
         echo "也可以把远程地址改为 SSH，例如 git@github.com:用户名/仓库名.git。"
-        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " confirm
-        if _confirm_yes "$confirm"; then
+        read -r -p "是否现在更新远程仓库 $remote 的地址？[y/N]: " choice
+        if _confirm_yes "$choice"; then
             add_or_update_remote
         fi
     else
@@ -302,6 +315,9 @@ push_with_guidance() {
     if [ "$ret" -ne 0 ]; then
         handle_push_failure "$tmp_err" "$remote" "$branch"
         case "$?" in
+            0)
+                ret=0
+                ;;
             2)
                 info "重新推送：git push -u $remote $branch"
                 git push -u "$remote" "$branch"
@@ -331,56 +347,45 @@ pull_rebase_interactive() {
     pull_rebase_branch "$remote" "$branch"
 }
 
-force_push_overwrite_remote() {
-    local remote
-    local branch
+force_push_branch() {
+    local remote="$1"
+    local branch="$2"
+    local require_yes="${3:-1}"
     local current_branch
     local confirm
-    local backup_branch
+    local backup_branch=""
 
     ensure_git_repo || return 1
 
-    warning "该操作会用本地当前代码覆盖远程分支历史。"
-    echo "适用场景：远程仓库是旧代码、初始 README，或你确认远程内容都不要了。"
-    echo "不适用场景：远程分支上有别人需要保留的提交。"
-    echo
-
-    if rebase_in_progress; then
-        warning "检测到当前正处于 rebase 状态，必须先中止 rebase 才能强制覆盖远程。"
-        read -r -p "是否执行 git rebase --abort？[y/N]: " confirm
-        if _confirm_yes "$confirm"; then
-            git rebase --abort || return 1
-        else
-            warning "已取消强制覆盖。"
-            return 1
-        fi
-    fi
-
     current_branch=$(git branch --show-current 2>/dev/null)
+
     if [ -z "$current_branch" ]; then
         backup_branch="backup-before-force-push-$(date '+%Y%m%d%H%M%S')"
-        warning "当前处于 detached HEAD，将先创建备份分支：$backup_branch"
+        warning "当前处于 detached HEAD，将先保存当前位置到备份分支：$backup_branch"
         git branch "$backup_branch" || return 1
-        read -r -p "请输入要覆盖的本地/远程分支名，默认 master: " branch
-        branch=${branch:-master}
-        git switch -C "$branch" || return 1
+    fi
+
+    if rebase_in_progress; then
+        warning "检测到未完成的 rebase，将先执行 git rebase --abort。"
+        git rebase --abort || return 1
+    fi
+
+    if [ -n "$backup_branch" ]; then
+        git switch -C "$branch" "$backup_branch" || return 1
     else
-        read -r -p "请输入要覆盖的分支名，默认当前分支 $current_branch: " branch
-        branch=${branch:-$current_branch}
+        current_branch=$(git branch --show-current 2>/dev/null)
         if [ "$branch" != "$current_branch" ]; then
             git switch "$branch" 2>/dev/null || git switch -C "$branch" || return 1
         fi
     fi
 
-    read -r -p "请输入远程名，默认 origin: " remote
-    remote=${remote:-origin}
-
-    echo
-    warning "即将执行：git push --force-with-lease $remote $branch"
-    read -r -p "确认用本地 $branch 覆盖远程 $remote/$branch？请输入 YES 继续: " confirm
-    if [ "$confirm" != "YES" ]; then
-        warning "已取消强制覆盖。"
-        return 1
+    if [ "$require_yes" -eq 1 ]; then
+        warning "即将执行：git push --force-with-lease $remote $branch"
+        read -r -p "确认用本地 $branch 完全覆盖远程 $remote/$branch？请输入 YES 继续: " confirm
+        if [ "$confirm" != "YES" ]; then
+            warning "已取消强制覆盖。"
+            return 1
+        fi
     fi
 
     git push --force-with-lease "$remote" "$branch"
@@ -394,10 +399,42 @@ force_push_overwrite_remote() {
     return "$ret"
 }
 
+force_push_overwrite_remote() {
+    local remote
+    local branch
+    local current_branch
+    local confirm
+
+    ensure_git_repo || return 1
+
+    warning "该操作会用本地当前代码覆盖远程分支历史。"
+    echo "适用场景：远程仓库是旧代码、初始 README，或你确认远程内容都不要了。"
+    echo "不适用场景：远程分支上有别人需要保留的提交。"
+    echo
+
+    current_branch=$(git branch --show-current 2>/dev/null)
+    if [ -z "$current_branch" ]; then
+        read -r -p "请输入要覆盖的本地/远程分支名，默认 master: " branch
+        branch=${branch:-master}
+    else
+        read -r -p "请输入要覆盖的分支名，默认当前分支 $current_branch: " branch
+        branch=${branch:-$current_branch}
+    fi
+
+    read -r -p "请输入远程名，默认 origin: " remote
+    remote=${remote:-origin}
+
+    force_push_branch "$remote" "$branch" 1
+}
+
 lazy_commit_push() {
     local repo_dir
     local msg
     local default_msg
+    local upload_mode
+    local remote
+    local branch
+    local current_branch
 
     check_git || return 1
     read -r -p "请输入要上传的 Git 仓库路径，留空表示当前目录: " repo_dir
@@ -442,7 +479,22 @@ lazy_commit_push() {
             warning "没有检测到文件变更，跳过 add/commit。"
         fi
 
-        push_with_guidance
+        echo
+        echo "上传方式："
+        echo "1. 普通推送（失败后再选择处理方式）"
+        echo "2. 强制覆盖远程（本地代码为准，不再 pull/rebase）"
+        read -r -p "请选择上传方式，默认 1: " upload_mode
+
+        if [ "$upload_mode" = "2" ]; then
+            read -r -p "请输入远程名，默认 origin: " remote
+            remote=${remote:-origin}
+            current_branch=$(git branch --show-current 2>/dev/null)
+            read -r -p "请输入分支名，默认当前分支 ${current_branch:-master}: " branch
+            branch=${branch:-${current_branch:-master}}
+            force_push_branch "$remote" "$branch" 1
+        else
+            push_with_guidance
+        fi
     )
 }
 
